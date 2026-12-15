@@ -1,371 +1,255 @@
-type Gl = WebGLRenderingContext;
-
-const VERT = `
-attribute vec3 aPos;
-uniform mat4 uMvp;
-void main() {
-  gl_Position = uMvp * vec4(aPos, 1.0);
+interface Node3D {
+  bx: number;
+  by: number;
+  bz: number;
+  ox: number;
+  oy: number;
+  vx: number;
+  vy: number;
+  size: number;
+  layer: number; // 0 = outer shell, 1 = inner core
 }
-`;
-
-const FRAG = `
-precision mediump float;
-uniform vec4 uColor;
-void main() {
-  gl_FragColor = uColor;
-}
-`;
-
-const POINT_VERT = `
-attribute vec3 aPos;
-attribute float aSize;
-uniform mat4 uMvp;
-uniform float uDpr;
-void main() {
-  gl_Position = uMvp * vec4(aPos, 1.0);
-  gl_PointSize = aSize * uDpr * (2.4 / max(0.35, gl_Position.w));
-}
-`;
-
-const POINT_FRAG = `
-precision mediump float;
-uniform vec4 uColor;
-void main() {
-  vec2 p = gl_PointCoord * 2.0 - 1.0;
-  float d = dot(p, p);
-  if (d > 1.0) discard;
-  float glow = pow(1.0 - d, 1.45);
-  gl_FragColor = vec4(uColor.rgb, uColor.a * glow);
-}
-`;
-
-function shellEdges(subdivisions: number): number[] {
-  const t = (1 + Math.sqrt(5)) / 2;
-  const verts = [
-    [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
-    [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
-    [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
-  ].map(([x, y, z]) => {
-    const l = Math.hypot(x, y, z);
-    return [x / l, y / l, z / l];
-  });
-  let faces = [
-    [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-    [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-    [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-    [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
-  ];
-  const midpoint = new Map<string, number>();
-  const mid = (i: number, j: number) => {
-    const key = i < j ? `${i}-${j}` : `${j}-${i}`;
-    const hit = midpoint.get(key);
-    if (hit !== undefined) return hit;
-    const a = verts[i];
-    const b = verts[j];
-    const x = (a[0] + b[0]) / 2;
-    const y = (a[1] + b[1]) / 2;
-    const z = (a[2] + b[2]) / 2;
-    const l = Math.hypot(x, y, z);
-    const index = verts.length;
-    verts.push([x / l, y / l, z / l]);
-    midpoint.set(key, index);
-    return index;
-  };
-  for (let step = 0; step < subdivisions; step++) {
-    const next: number[][] = [];
-    midpoint.clear();
-    for (const [a, b, c] of faces) {
-      const ab = mid(a, b);
-      const bc = mid(b, c);
-      const ca = mid(c, a);
-      next.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]);
-    }
-    faces = next;
-  }
-  const seen = new Set<string>();
-  const edges: number[] = [];
-  for (const [a, b, c] of faces) {
-    for (const [i, j] of [[a, b], [b, c], [c, a]] as const) {
-      const key = i < j ? `${i}-${j}` : `${j}-${i}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push(verts[i][0], verts[i][1], verts[i][2], verts[j][0], verts[j][1], verts[j][2]);
-    }
-  }
-  return edges;
-}
-
-function ring(radius: number, segments: number): Float32Array {
-  const data = new Float32Array(segments * 2 * 3);
-  for (let i = 0; i < segments; i++) {
-    const a0 = (i / segments) * Math.PI * 2;
-    const a1 = ((i + 1) / segments) * Math.PI * 2;
-    const o = i * 6;
-    data[o] = Math.cos(a0) * radius;
-    data[o + 1] = 0;
-    data[o + 2] = Math.sin(a0) * radius;
-    data[o + 3] = Math.cos(a1) * radius;
-    data[o + 4] = 0;
-    data[o + 5] = Math.sin(a1) * radius;
-  }
-  return data;
-}
-
-function scaleEdges(edges: number[], scale: number): Float32Array {
-  const data = new Float32Array(edges.length);
-  for (let i = 0; i < edges.length; i++) data[i] = edges[i] * scale;
-  return data;
-}
-
-function compile(gl: Gl, type: number, source: string): WebGLShader {
-  const shader = gl.createShader(type);
-  if (!shader) throw new Error("shader");
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    const log = gl.getShaderInfoLog(shader) ?? "";
-    gl.deleteShader(shader);
-    throw new Error(log);
-  }
-  return shader;
-}
-
-function program(gl: Gl, vert: string, frag: string): WebGLProgram {
-  const p = gl.createProgram();
-  if (!p) throw new Error("program");
-  gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, vert));
-  gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, frag));
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    throw new Error(gl.getProgramInfoLog(p) ?? "link");
-  }
-  return p;
-}
-
-function identity(): Float32Array {
-  const m = new Float32Array(16);
-  m[0] = m[5] = m[10] = m[15] = 1;
-  return m;
-}
-
-function multiply(a: Float32Array, b: Float32Array, out = new Float32Array(16)): Float32Array {
-  for (let c = 0; c < 4; c++) {
-    for (let r = 0; r < 4; r++) {
-      out[c * 4 + r] =
-        a[r] * b[c * 4] +
-        a[4 + r] * b[c * 4 + 1] +
-        a[8 + r] * b[c * 4 + 2] +
-        a[12 + r] * b[c * 4 + 3];
-    }
-  }
-  return out;
-}
-
-function perspective(fov: number, aspect: number, near: number, far: number): Float32Array {
-  const m = new Float32Array(16);
-  const f = 1 / Math.tan(fov / 2);
-  m[0] = f / aspect;
-  m[5] = f;
-  m[10] = (far + near) / (near - far);
-  m[11] = -1;
-  m[14] = (2 * far * near) / (near - far);
-  return m;
-}
-
-function rotateX(angle: number): Float32Array {
-  const m = identity();
-  const c = Math.cos(angle);
-  const s = Math.sin(angle);
-  m[5] = c;
-  m[6] = s;
-  m[9] = -s;
-  m[10] = c;
-  return m;
-}
-
-function rotateY(angle: number): Float32Array {
-  const m = identity();
-  const c = Math.cos(angle);
-  const s = Math.sin(angle);
-  m[0] = c;
-  m[2] = -s;
-  m[8] = s;
-  m[10] = c;
-  return m;
-}
-
-function translateZ(z: number): Float32Array {
-  const m = identity();
-  m[14] = z;
-  return m;
-}
-
-function readRgb(name: string): [number, number, number] {
-  const raw = getComputedStyle(document.documentElement).getPropertyValue(name);
-  const [r, g, b] = raw.split(",").map((part) => Number(part.trim()));
-  return [(r || 0) / 255, (g || 0) / 255, (b || 0) / 255];
-}
-
-const SATS = [
-  { radius: 1.45, speed: 0.55, phase: 0.4, tilt: 0.28, size: 18 },
-  { radius: 1.7, speed: -0.34, phase: 2.2, tilt: -0.18, size: 14 },
-  { radius: 1.2, speed: 0.82, phase: 4.1, tilt: 0.5, size: 12 },
-];
 
 export function mount(canvas: HTMLCanvasElement, onReady: () => void): () => void {
-  const gl = canvas.getContext("webgl", {
-    alpha: true,
-    antialias: true,
-    premultipliedAlpha: true,
-    powerPreference: "low-power",
-  });
-  if (!gl) return () => {};
-
-  let lineProg: WebGLProgram;
-  let pointProg: WebGLProgram;
-  try {
-    lineProg = program(gl, VERT, FRAG);
-    pointProg = program(gl, POINT_VERT, POINT_FRAG);
-  } catch {
-    return () => {};
-  }
-
-  const shell = scaleEdges(shellEdges(1), 1);
-  const inner = scaleEdges(shellEdges(0), 0.46);
-  const orbit = ring(1.62, 72);
-
-  const shellBuf = gl.createBuffer();
-  const innerBuf = gl.createBuffer();
-  const orbitBuf = gl.createBuffer();
-  const pointBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, shellBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, shell, gl.STATIC_DRAW);
-  gl.bindBuffer(gl.ARRAY_BUFFER, innerBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, inner, gl.STATIC_DRAW);
-  gl.bindBuffer(gl.ARRAY_BUFFER, orbitBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, orbit, gl.STATIC_DRAW);
-
-  const lineLoc = gl.getAttribLocation(lineProg, "aPos");
-  const lineMvp = gl.getUniformLocation(lineProg, "uMvp");
-  const lineColor = gl.getUniformLocation(lineProg, "uColor");
-  const pointLoc = gl.getAttribLocation(pointProg, "aPos");
-  const pointSize = gl.getAttribLocation(pointProg, "aSize");
-  const pointMvp = gl.getUniformLocation(pointProg, "uMvp");
-  const pointDpr = gl.getUniformLocation(pointProg, "uDpr");
-  const pointColor = gl.getUniformLocation(pointProg, "uColor");
-
-  let lineRgb = readRgb("--gl-line");
-  let hotRgb = readRgb("--gl-hot");
-  const onTheme = () => {
-    lineRgb = readRgb("--gl-line");
-    hotRgb = readRgb("--gl-hot");
-  };
-  document.addEventListener("themechange", onTheme);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return () => {};
 
   const parent = canvas.parentElement ?? canvas;
-  let pointerX = 0;
-  let pointerY = 0;
-  const onPointer = (event: PointerEvent) => {
-    const rect = parent.getBoundingClientRect();
-    pointerX = ((event.clientX - rect.left) / rect.width - 0.5) * 2;
-    pointerY = ((event.clientY - rect.top) / rect.height - 0.5) * 2;
-  };
-  const onLeave = () => {
-    pointerX = 0;
-    pointerY = 0;
-  };
-  parent.addEventListener("pointermove", onPointer);
-  parent.addEventListener("pointerleave", onLeave);
+
+  // Build JARVIS-style dual-layer holographic neural sphere (outer shell + dense inner core)
+  const nodes: Node3D[] = [];
+  const golden = Math.PI * (3 - Math.sqrt(5));
+
+  const OUTER = 200;
+  for (let i = 0; i < OUTER; i++) {
+    const y = 1 - (i / (OUTER - 1)) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const t = golden * i;
+    nodes.push({
+      bx: Math.cos(t) * r,
+      by: y,
+      bz: Math.sin(t) * r,
+      ox: 0,
+      oy: 0,
+      vx: 0,
+      vy: 0,
+      size: 1.1 + (i % 4) * 0.35,
+      layer: 0,
+    });
+  }
+
+  const INNER = 85;
+  for (let i = 0; i < INNER; i++) {
+    const y = 1 - (i / (INNER - 1)) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y * y)) * 0.56;
+    const t = golden * i * 1.3;
+    nodes.push({
+      bx: Math.cos(t) * r,
+      by: y * 0.56,
+      bz: Math.sin(t) * r,
+      ox: 0,
+      oy: 0,
+      vx: 0,
+      vy: 0,
+      size: 1.35 + (i % 3) * 0.4,
+      layer: 1,
+    });
+  }
 
   let width = 0;
   let height = 0;
   let dpr = 1;
   const resize = () => {
     const rect = canvas.getBoundingClientRect();
-    dpr = Math.min(window.devicePixelRatio || 1, rect.width < 700 ? 1.25 : 1.5);
-    const nextW = Math.max(1, Math.round(rect.width * dpr));
-    const nextH = Math.max(1, Math.round(rect.height * dpr));
-    if (nextW === width && nextH === height) return;
-    width = nextW;
-    height = nextH;
-    canvas.width = width;
-    canvas.height = height;
-    gl.viewport(0, 0, width, height);
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    width = Math.max(1, rect.width);
+    height = Math.max(1, rect.height);
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   };
   const observer = new ResizeObserver(resize);
   observer.observe(canvas);
   resize();
 
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  gl.clearColor(0, 0, 0, 0);
+  let pointerX = -9999;
+  let pointerY = -9999;
+  let pointerActive = false;
 
-  let frame = 0;
+  const onPointerMove = (event: PointerEvent) => {
+    const rect = parent.getBoundingClientRect();
+    pointerX = event.clientX - rect.left;
+    pointerY = event.clientY - rect.top;
+    pointerActive = true;
+  };
+  const onPointerLeave = () => {
+    pointerActive = false;
+  };
+  parent.addEventListener("pointermove", onPointerMove);
+  parent.addEventListener("pointerleave", onPointerLeave);
+
   let running = true;
   let visible = true;
   let ready = false;
+  let frame = 0;
   const started = performance.now();
-  const proj = new Float32Array(16);
-  const view = new Float32Array(16);
-  const model = new Float32Array(16);
-  const mvp = new Float32Array(16);
-  const tmp = new Float32Array(16);
 
-  const drawLines = (buffer: WebGLBuffer | null, count: number, matrix: Float32Array, color: [number, number, number], alpha: number) => {
-    gl.useProgram(lineProg);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.enableVertexAttribArray(lineLoc);
-    gl.vertexAttribPointer(lineLoc, 3, gl.FLOAT, false, 0, 0);
-    gl.uniformMatrix4fv(lineMvp, false, matrix);
-    gl.uniform4f(lineColor, color[0], color[1], color[2], alpha);
-    gl.drawArrays(gl.LINES, 0, count);
-  };
+  const vis = new IntersectionObserver(
+    (entries) => {
+      visible = entries.some((e) => e.isIntersecting);
+    },
+    { threshold: 0.05 },
+  );
+  vis.observe(parent);
 
   const tick = (now: number) => {
     if (!running) return;
     frame = requestAnimationFrame(tick);
     if (!visible || document.hidden) return;
-    resize();
+
     const t = (now - started) / 1000;
-    const yaw = t * 0.18 + pointerX * 0.45;
-    const pitch = 0.35 + pointerY * 0.28;
-    const aspect = width / Math.max(1, height);
-    perspective(0.72, aspect, 0.1, 20).forEach((v, i) => { proj[i] = v; });
-    const viewM = multiply(translateZ(-4.35), multiply(rotateX(pitch), rotateY(yaw), tmp), view);
-    multiply(proj, viewM, mvp);
+    const isLight = document.documentElement.classList.contains("light");
 
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    drawLines(orbitBuf, orbit.length / 3, mvp, lineRgb, 0.35);
-    drawLines(shellBuf, shell.length / 3, mvp, lineRgb, 0.82);
+    ctx.clearRect(0, 0, width, height);
 
-    const innerView = multiply(translateZ(-4.35), multiply(rotateX(-pitch * 0.4), rotateY(-yaw * 1.4), tmp), model);
-    const innerMvp = multiply(proj, innerView, tmp);
-    drawLines(innerBuf, inner.length / 3, innerMvp, hotRgb, 0.55);
+    const cx = width * 0.48;
+    const cy = height * 0.48;
+    const baseR = Math.min(width, height) * 0.35;
 
-    const points = new Float32Array(4 * 4);
-    points[0] = 0;
-    points[1] = 0;
-    points[2] = 0;
-    points[3] = 26;
-    SATS.forEach((sat, index) => {
-      const angle = t * sat.speed + sat.phase;
-      const o = (index + 1) * 4;
-      points[o] = Math.cos(angle) * sat.radius;
-      points[o + 1] = Math.sin(angle * 0.85) * sat.tilt;
-      points[o + 2] = Math.sin(angle) * sat.radius;
-      points[o + 3] = sat.size;
-    });
-    gl.useProgram(pointProg);
-    gl.bindBuffer(gl.ARRAY_BUFFER, pointBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, points, gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(pointLoc);
-    gl.vertexAttribPointer(pointLoc, 3, gl.FLOAT, false, 16, 0);
-    gl.enableVertexAttribArray(pointSize);
-    gl.vertexAttribPointer(pointSize, 1, gl.FLOAT, false, 16, 12);
-    gl.uniformMatrix4fv(pointMvp, false, mvp);
-    gl.uniform1f(pointDpr, dpr);
-    gl.uniform4f(pointColor, hotRgb[0], hotRgb[1], hotRgb[2], 0.95);
-    gl.drawArrays(gl.POINTS, 0, 4);
+    // Subtle JARVIS core pulse glow
+    const pulse = 1 + Math.sin(t * 2.1) * 0.04;
+    const coreGlow = ctx.createRadialGradient(cx, cy, baseR * 0.04, cx, cy, baseR * 1.15 * pulse);
+    if (isLight) {
+      coreGlow.addColorStop(0, "rgba(43, 108, 176, 0.14)");
+      coreGlow.addColorStop(0.5, "rgba(43, 108, 176, 0.04)");
+      coreGlow.addColorStop(1, "rgba(247, 247, 245, 0)");
+    } else {
+      coreGlow.addColorStop(0, "rgba(140, 200, 255, 0.22)");
+      coreGlow.addColorStop(0.45, "rgba(140, 200, 255, 0.06)");
+      coreGlow.addColorStop(1, "rgba(9, 10, 13, 0)");
+    }
+    ctx.fillStyle = coreGlow;
+    ctx.beginPath();
+    ctx.arc(cx, cy, baseR * 1.15 * pulse, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Two crisp holographic HUD rings (slow autonomous rotation, never tilted by cursor)
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = isLight ? "rgba(43, 108, 176, 0.18)" : "rgba(140, 200, 255, 0.16)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, baseR * 1.14, baseR * 0.34, t * 0.12, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.setLineDash([4, 8]);
+    ctx.strokeStyle = isLight ? "rgba(17, 18, 20, 0.14)" : "rgba(244, 245, 247, 0.14)";
+    ctx.beginPath();
+    ctx.ellipse(0, 0, baseR * 1.06, baseR * 0.52, -t * 0.09 + 0.8, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Gentle autonomous rotation only; cursor parts particles directly as you move through
+    const rotY = t * 0.2;
+    const rotX = 0.24 + Math.sin(t * 0.35) * 0.08;
+    const cosY = Math.cos(rotY);
+    const sinY = Math.sin(rotY);
+    const cosX = Math.cos(rotX);
+    const sinX = Math.sin(rotX);
+
+    const projected: { x: number; y: number; z: number; size: number; excite: number; layer: number }[] = [];
+
+    for (const n of nodes) {
+      const dir = n.layer === 1 ? -1 : 1;
+      const cyRot = dir === 1 ? cosY : Math.cos(-rotY * 1.35);
+      const syRot = dir === 1 ? sinY : Math.sin(-rotY * 1.35);
+
+      const rx = n.bx * cyRot - n.bz * syRot;
+      const rz1 = n.bx * syRot + n.bz * cyRot;
+      const ry = n.by * cosX - rz1 * sinX;
+      const rz = n.by * sinX + rz1 * cosX;
+
+      const persp = 3.1 / (3.1 - rz);
+      let px = cx + rx * baseR * persp;
+      let py = cy + ry * baseR * persp;
+
+      // Cursor moves THROUGH the particles: direct radial parting + luminous excitation
+      let excite = 0;
+      if (pointerActive) {
+        const dx = px + n.ox - pointerX;
+        const dy = py + n.oy - pointerY;
+        const dist = Math.hypot(dx, dy);
+        const radius = 88;
+        if (dist < radius && dist > 0.1) {
+          excite = 1 - dist / radius;
+          const push = excite * excite * 4.8;
+          n.vx += (dx / dist) * push;
+          n.vy += (dy / dist) * push;
+        }
+      }
+
+      // Smooth spring return after cursor passes through
+      n.vx += -n.ox * 0.09;
+      n.vy += -n.oy * 0.09;
+      n.vx *= 0.82;
+      n.vy *= 0.82;
+      n.ox += n.vx;
+      n.oy += n.vy;
+
+      px += n.ox;
+      py += n.oy;
+
+      projected.push({ x: px, y: py, z: rz, size: n.size * persp, excite, layer: n.layer });
+    }
+
+    // Draw crisp JARVIS neural mesh links between nearby nodes
+    ctx.lineWidth = 0.75;
+    const maxLink = baseR * 0.27;
+    for (let i = 0; i < projected.length; i++) {
+      const a = projected[i];
+      if (a.z < -0.35) continue;
+      for (let j = i + 1; j < projected.length; j++) {
+        const b = projected[j];
+        if (b.z < -0.35) continue;
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        const d = Math.hypot(dx, dy);
+        if (d < maxLink) {
+          const near = Math.max(a.excite, b.excite);
+          const alpha = (1 - d / maxLink) * (0.2 + near * 0.5);
+          if (isLight) {
+            ctx.strokeStyle = `rgba(43, 108, 176, ${alpha.toFixed(3)})`;
+          } else {
+            ctx.strokeStyle = near > 0.15
+              ? `rgba(140, 200, 255, ${alpha.toFixed(3)})`
+              : `rgba(210, 224, 245, ${(alpha * 0.85).toFixed(3)})`;
+          }
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Draw glowing particle nodes
+    for (const p of projected) {
+      const depth = Math.max(0.18, Math.min(1, (p.z + 1) * 0.55));
+      const alpha = Math.min(1, depth * 0.85 + p.excite * 0.4);
+      if (isLight) {
+        ctx.fillStyle = p.layer === 1 || p.excite > 0.2
+          ? `rgba(43, 108, 176, ${alpha.toFixed(3)})`
+          : `rgba(17, 18, 20, ${(alpha * 0.7).toFixed(3)})`;
+      } else {
+        ctx.fillStyle = p.layer === 1 || p.excite > 0.15
+          ? `rgba(140, 200, 255, ${alpha.toFixed(3)})`
+          : `rgba(244, 245, 247, ${alpha.toFixed(3)})`;
+      }
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size + p.excite * 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     if (!ready) {
       ready = true;
@@ -373,11 +257,6 @@ export function mount(canvas: HTMLCanvasElement, onReady: () => void): () => voi
     }
   };
 
-  const onVis = (entries: IntersectionObserverEntry[]) => {
-    visible = entries.some((entry) => entry.isIntersecting);
-  };
-  const vis = new IntersectionObserver(onVis, { threshold: 0.05 });
-  vis.observe(parent);
   frame = requestAnimationFrame(tick);
 
   return () => {
@@ -385,9 +264,7 @@ export function mount(canvas: HTMLCanvasElement, onReady: () => void): () => voi
     cancelAnimationFrame(frame);
     observer.disconnect();
     vis.disconnect();
-    document.removeEventListener("themechange", onTheme);
-    parent.removeEventListener("pointermove", onPointer);
-    parent.removeEventListener("pointerleave", onLeave);
-    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    parent.removeEventListener("pointermove", onPointerMove);
+    parent.removeEventListener("pointerleave", onPointerLeave);
   };
 }
